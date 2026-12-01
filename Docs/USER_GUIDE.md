@@ -4,21 +4,33 @@
 
 **Naval Command** extends classic Battleship to **2–8 players** over **Peer-to-Peer (P2P)** networking with 3D ship visuals, animated explosions and sinking sequences, and procedural naval audio.
 
-The project provides two build targets backed by the same C++17 gameplay and P2P networking core (`Source\Battleship\Core` and `Source\Battleship\Network`):
-1. **Standalone Windows 3D Client (`BattleshipStandalone.exe`)** — Compiles directly with a local Visual Studio MSVC installation (`build.bat`), rendering via Direct3D 11 and Windows Multimedia Audio with zero external dependencies.
-2. **Unreal Engine 5 Project (`Battleship.uproject`)** — Opens in Unreal Engine 5.4+ with C++ actors (`ABattleshipGameMode`, `ABattleshipBoardActor`, `ABattleshipShipActor`, `ABattleshipExplosionActor`, `ABattleshipPlayerController`, and `UBattleshipP2PSubsystem`).
+The project provides two build targets backed by a shared C++17 gameplay library (`Source\Battleship\Core`):
+1. **Unreal Engine 5 Target (`Battleship.uproject`, UE 5.3–5.5+)** — Uses native Unreal Engine subsystems and network stacks:
+   - **P2P Socket Mesh & Voice Relay (`Sockets`, `Networking`)**: `UBattleshipP2PSubsystem` and `UBattleshipVoiceAndPacketRelay` (`ISocketSubsystem`, `FSocket`, `FUdpSocketBuilder`, `FUdpSocketReceiver`, `FTcpListener`, `FMemoryReader`/`FMemoryWriter`).
+   - **Online Sessions & Replication (`OnlineSubsystem`, `OnlineSubsystemNull`, `IpNetDriver`)**: `UBattleshipOnlineSessionSubsystem` (`IOnlineSessionPtr` LAN/P2P session hosting, discovery, and travel) + `ABattleshipGameMode`, `ABattleshipGameState`, `ABattleshipPlayerState`, and `ABattleshipPlayerController` (`DOREPLIFETIME` property replication and `Server`/`Client`/`NetMulticast` RPCs).
+   - **Telemetry, Cloud & Persistence (`HTTP`, `Json`, `SaveGame`)**: `UBattleshipTelemetryService` (`FHttpModule` + `FJsonSerializer`) and `UBattleshipPersistenceService` (`USaveGame`, `IPlatformFile`, `FFileHelper`, `FArchive`).
+   - **3D Actors, Procedural Audio & HUD**: `ABattleshipBoardActor`, `ABattleshipShipActor`, `ABattleshipExplosionActor`, `USoundWaveProcedural` 16-bit PCM naval sound playback, and `ABattleshipHUD` interactive `UCanvas` UI.
+2. **Standalone Windows 3D Client (`BattleshipStandalone.exe`)** — Compiles directly with Visual Studio MSVC (`build.bat`), rendering via Direct3D 11 and Windows Multimedia Audio.
 
 ---
 
 ## 2. Building & Launching
 
-### Prerequisites (Standalone MSVC)
-- Windows 10/11 (x64)
-- Visual Studio 2022 or 2026 with **Desktop development with C++** (MSVC `cl.exe`, Windows SDK, CMake)
-- Python 3 (optional; regenerates `Content\Meshes\*.obj` and `Content\Audio\*.wav` via `Tools\GenerateAssets.py`)
+### Building in Unreal Engine 5 (5.3–5.5+)
+1. On a Windows PC with Unreal Engine 5.3, 5.4, or 5.5+ and Visual Studio 2022/2026 installed, clone this repository.
+2. **From Unreal Editor / Visual Studio**:
+   - Right-click `Battleship.uproject` and select **Generate Visual Studio project files**, or open `Battleship.uproject` directly in Unreal Editor and confirm building `Battleship`.
+   - Build **Development Editor** (`Win64`) in `Battleship.sln` and press **Play (PIE)** (`ABattleshipGameMode` and `ABattleshipHUD` start automatically via `Config\DefaultEngine.ini`).
+   - For multi-player testing on one machine in UE5, either launch multiple `-game` instances (`UnrealEditor.exe "%CD%\Battleship.uproject" -game -ResX=1280 -ResY=720 -WinX=40 -WinY=40`) and connect via the in-game P2P Lobby HUD, or set **Number of Players** to `2`–`8` under Unreal Editor **Play -> Multiplayer Options** (`Play As Listen Server`).
+3. **From UnrealBuildTool Command Line**:
+   ```bat
+   "%UE_ROOT%\Engine\Build\BatchFiles\Build.bat" BattleshipEditor Win64 Development "%CD%\Battleship.uproject" -WaitMutex
+   "%UE_ROOT%\Engine\Build\BatchFiles\Build.bat" Battleship Win64 Development "%CD%\Battleship.uproject" -WaitMutex
+   ```
 
-### Build Steps
-Open `cmd.exe` or PowerShell in the repository root and run:
+### Building Standalone Client (MSVC Only)
+- Windows 10/11 (x64) with Visual Studio 2022 or 2026 (**Desktop development with C++**)
+- Open `cmd.exe` or PowerShell in the repository root and run:
 
 ```bat
 build.bat Release
@@ -27,11 +39,6 @@ build.bat Release
 Outputs are placed in `build\bin\`:
 - `build\bin\BattleshipStandalone.exe` — Interactive 3D game client
 - `build\bin\BattleshipTests.exe` — Automated 2–8 player rules & live UDP P2P mesh test suite
-
-### Opening in Unreal Engine 5
-1. Install Unreal Engine 5.4 or newer.
-2. Right-click `Battleship.uproject` and choose **Generate Visual Studio project files**, or open `Battleship.uproject` directly in Unreal Editor and let it compile the `Battleship` C++ module.
-3. Press **Play (PIE)** or launch standalone instances; `ABattleshipGameMode` is configured as the default game mode in `Config\DefaultEngine.ini`.
 
 ---
 

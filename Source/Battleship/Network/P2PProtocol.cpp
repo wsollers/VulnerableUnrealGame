@@ -154,9 +154,17 @@ bool P2PProtocol::DeserializePeerList(
         return false;
     }
 
-    outMode = static_cast<EGameRuleMode>(payload[0]);
-    outPhase = static_cast<EMatchPhase>(payload[1]);
+    if (payload[0] > static_cast<uint8_t>(EGameRuleMode::SharedOceanArena) ||
+        payload[1] > static_cast<uint8_t>(EMatchPhase::GameOver))
+    {
+        return false;
+    }
+
     uint8_t count = payload[2];
+    if (count > MAX_PLAYERS)
+    {
+        return false;
+    }
 
     size_t expectedBytes = 3 + static_cast<size_t>(count) * sizeof(PeerEndpointRecord);
     if (payloadLen < expectedBytes)
@@ -164,10 +172,15 @@ bool P2PProtocol::DeserializePeerList(
         return false;
     }
 
-    outPeers.resize(count);
-    if (count > 0)
+    outMode = static_cast<EGameRuleMode>(payload[0]);
+    outPhase = static_cast<EMatchPhase>(payload[1]);
+
+    outPeers.assign(count, PeerEndpointRecord{});
+    for (uint8_t i = 0; i < count; ++i)
     {
-        std::memcpy(outPeers.data(), payload + 3, static_cast<size_t>(count) * sizeof(PeerEndpointRecord));
+        std::memcpy(&outPeers[i], payload + 3 + static_cast<size_t>(i) * sizeof(PeerEndpointRecord), sizeof(PeerEndpointRecord));
+        outPeers[i].ipAddress[sizeof(outPeers[i].ipAddress) - 1] = '\0';
+        outPeers[i].playerName[sizeof(outPeers[i].playerName) - 1] = '\0';
     }
 
     return true;
@@ -341,6 +354,84 @@ bool P2PProtocol::DeserializeChat(
     outName = nameBuf;
     outMessage = msgBuf;
     return true;
+}
+
+std::vector<uint8_t> P2PProtocol::PackHeartbeatFrame(
+    uint32_t uptimeMs,
+    uint16_t activePeers,
+    EMatchPhase phase,
+    const char* statusTag)
+{
+    HeartbeatFrame frame{};
+    frame.uptimeMs = uptimeMs;
+    frame.activePeers = (activePeers <= MAX_PLAYERS) ? activePeers : static_cast<uint16_t>(MAX_PLAYERS);
+    frame.matchPhase = static_cast<uint8_t>(phase);
+    std::snprintf(frame.statusTag, sizeof(frame.statusTag), "%s", statusTag ? statusTag : "ok");
+
+    std::vector<uint8_t> payload(sizeof(HeartbeatFrame));
+    std::memcpy(payload.data(), &frame, sizeof(HeartbeatFrame));
+    return payload;
+}
+
+bool P2PProtocol::UnpackHeartbeatFrame(
+    const uint8_t* payload,
+    size_t payloadLen,
+    HeartbeatFrame& outFrame)
+{
+    std::memset(&outFrame, 0, sizeof(outFrame));
+    if (payload == nullptr || payloadLen < sizeof(HeartbeatFrame) || payloadLen > MAX_PACKET_BYTES)
+    {
+        return false;
+    }
+
+    size_t copyLen = (payloadLen < sizeof(HeartbeatFrame)) ? payloadLen : sizeof(HeartbeatFrame);
+    std::memcpy(&outFrame, payload, copyLen);
+    outFrame.statusTag[sizeof(outFrame.statusTag) - 1] = '\0';
+
+    if (outFrame.activePeers > MAX_PLAYERS ||
+        outFrame.matchPhase > static_cast<uint8_t>(EMatchPhase::GameOver))
+    {
+        std::memset(&outFrame, 0, sizeof(outFrame));
+        return false;
+    }
+
+    return true;
+}
+
+bool P2PProtocol::ConstantTimeVerifyMac(const uint8_t* macA, const uint8_t* macB, size_t macLen)
+{
+    if (macA == nullptr || macB == nullptr || macLen == 0)
+    {
+        return false;
+    }
+
+    uint8_t diff = 0;
+    for (size_t i = 0; i < macLen; ++i)
+    {
+        diff |= static_cast<uint8_t>(macA[i] ^ macB[i]);
+    }
+    return diff == 0;
+}
+
+uint32_t P2PProtocol::ComputeBoardStateChecksum(const uint8_t* cells, size_t cellCount)
+{
+    constexpr size_t kMaxBoardCells = static_cast<size_t>(MAX_GRID_SIZE) * static_cast<size_t>(MAX_GRID_SIZE);
+    if (cells == nullptr || cellCount == 0 || cellCount > kMaxBoardCells)
+    {
+        return 0u;
+    }
+
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < cellCount; ++i)
+    {
+        crc ^= static_cast<uint32_t>(cells[i]);
+        for (int bit = 0; bit < 8; ++bit)
+        {
+            uint32_t mask = static_cast<uint32_t>(-(static_cast<int32_t>(crc & 1u)));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
 }
 
 } // namespace Battleship

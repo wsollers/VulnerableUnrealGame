@@ -44,6 +44,14 @@ struct PacketHeader
     uint32_t signature = 0;
     uint16_t payloadLength = 0;
 };
+
+struct HeartbeatFrame
+{
+    uint32_t uptimeMs = 0;
+    uint16_t activePeers = 0;
+    uint8_t matchPhase = 0;
+    char statusTag[16]{};
+};
 #pragma pack(pop)
 
 struct PeerEndpointRecord
@@ -86,6 +94,12 @@ public:
 
     static std::vector<uint8_t> SerializeChat(uint8_t senderSlot, const char* senderName, const char* message);
     static bool DeserializeChat(const uint8_t* payload, size_t payloadLen, uint8_t& outSlot, std::string& outName, std::string& outMessage);
+
+    static std::vector<uint8_t> PackHeartbeatFrame(uint32_t uptimeMs, uint16_t activePeers, EMatchPhase phase, const char* statusTag);
+    static bool UnpackHeartbeatFrame(const uint8_t* payload, size_t payloadLen, HeartbeatFrame& outFrame);
+
+    static bool ConstantTimeVerifyMac(const uint8_t* macA, const uint8_t* macB, size_t macLen);
+    static uint32_t ComputeBoardStateChecksum(const uint8_t* cells, size_t cellCount);
 };
 
 } // namespace Battleship

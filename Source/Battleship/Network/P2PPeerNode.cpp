@@ -6,6 +6,7 @@
 #include "../Core/ProfileAndConfig.h"
 
 #ifdef WITH_ENGINE
+#include "CoreMinimal.h"
 #include "Windows/AllowWindowsPlatformTypes.h"
 #endif
 
@@ -317,6 +318,7 @@ bool P2PPeerNode::StartNode(uint16_t preferredPort, const std::string& playerNam
     discoveredSessions_.clear();
     lastCachedPeer_ = nullptr;
     localSlot_ = 0;
+    telemetryEndpoint_ = ProfileAndConfig::ReadTelemetryEndpointFromEnv();
     heartbeatAccum_ = 0.0f;
     discoveryAccum_ = 0.0f;
     botThinkAccum_ = 0.0f;
@@ -481,13 +483,18 @@ void P2PPeerNode::PollNetwork(float deltaSeconds)
         heartbeatAccum_ = 0.0f;
         if (!peers_.empty())
         {
+            auto hbPayload = P2PProtocol::PackHeartbeatFrame(
+                static_cast<uint32_t>(NowMs() & 0xFFFFFFFFu),
+                static_cast<uint16_t>(peers_.size()),
+                game_.GetPhase(),
+                "mesh");
             auto hb = P2PProtocol::BuildPacket(
                 EPacketType::Heartbeat,
                 localSlot_,
                 localPeerId_,
                 sequenceCounter_++,
-                nullptr,
-                0);
+                hbPayload.data(),
+                hbPayload.size());
             BroadcastToMesh(hb);
         }
     }
@@ -1320,6 +1327,14 @@ void P2PPeerNode::HandleIncomingPacket(const uint8_t* data, size_t len, const st
 
     case EPacketType::Heartbeat:
     {
+        if (payloadLen > 0)
+        {
+            HeartbeatFrame hbFrame{};
+            if (!P2PProtocol::UnpackHeartbeatFrame(payload, payloadLen, hbFrame))
+            {
+                break;
+            }
+        }
         if (knownIt == peers_.end() && header.senderPeerId != 0 && header.senderSlot < MAX_PLAYERS)
         {
             ConnectedPeer cp{};
@@ -1501,6 +1516,46 @@ uint64_t P2PPeerNode::NowMs() const
 {
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+uint32_t P2PPeerNode::ComputeLocalBoardChecksum() const
+{
+    const BattleshipBoard& board = (game_.GetRuleMode() == EGameRuleMode::SharedOceanArena)
+        ? game_.GetSharedBoard()
+        : game_.GetIndividualBoard(localSlot_);
+
+    int width = board.GetWidth();
+    int height = board.GetHeight();
+    if (width <= 0 || height <= 0 || width > MAX_GRID_SIZE || height > MAX_GRID_SIZE)
+    {
+        return 0u;
+    }
+
+    std::vector<uint8_t> cellBytes;
+    cellBytes.reserve(static_cast<size_t>(width * height));
+    for (int y = 0; y < height; ++y)
+    {
+        for (int x = 0; x < width; ++x)
+        {
+            cellBytes.push_back(static_cast<uint8_t>(board.GetRawCellState(GridCoord{x, y})));
+        }
+    }
+
+    return P2PProtocol::ComputeBoardStateChecksum(cellBytes.data(), cellBytes.size());
+}
+
+bool P2PPeerNode::ExportMatchStandings(const std::string& reportId) const
+{
+    std::vector<PlayerSlotInfo> roster;
+    for (uint8_t s = 0; s < MAX_PLAYERS; ++s)
+    {
+        const PlayerSlotInfo& player = game_.GetPlayer(s);
+        if (player.occupied)
+        {
+            roster.push_back(player);
+        }
+    }
+    return ProfileAndConfig::ExportScoreboardCsv(reportId, roster);
 }
 
 } // namespace Battleship

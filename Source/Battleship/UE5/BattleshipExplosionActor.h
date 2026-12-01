@@ -21,10 +21,25 @@ public:
 	ABattleshipExplosionActor();
 
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void Tick(float DeltaTime) override;
 
 	UFUNCTION(BlueprintCallable, Category = "Battleship|VFX")
 	void InitializeEffect(bool bWaterSplash, float IntensityScale = 1.0f);
+
+	UFUNCTION(BlueprintCallable, Category = "Battleship|VFX")
+	void ConfigureBallisticArc(
+		const FVector& InLaunchWorldLocation,
+		const FVector& InImpactWorldLocation,
+		float InFlightDurationSeconds = 0.36f,
+		float InArcApexHeight = 320.0f);
+
+	FTransform* AllocateDebrisInstanceTransforms(int32 DebrisCount);
+
+	UFUNCTION(BlueprintCallable, Category = "Battleship|VFX")
+	void BuildBoundedSparkVelocities(int32 RequestedCount);
+
+	int32 GetSparkVelocityCount() const { return SparkVelocities.Num(); }
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Battleship|VFX")
 	bool bIsWaterSplash = false;
@@ -40,7 +55,13 @@ protected:
 	TObjectPtr<USceneComponent> SceneRoot;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Battleship|VFX")
+	TObjectPtr<UStaticMeshComponent> ShellProjectileMesh;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Battleship|VFX")
 	TObjectPtr<UStaticMeshComponent> CoreSphereMesh;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Battleship|VFX")
+	TObjectPtr<UStaticMeshComponent> SplashColumnMesh;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Battleship|VFX")
 	TObjectPtr<UStaticMeshComponent> ShockwaveRingMesh;
@@ -55,7 +76,13 @@ protected:
 	TObjectPtr<UMaterialInterface> BaseShapeMaterial;
 
 	UPROPERTY()
+	TObjectPtr<UMaterialInstanceDynamic> ShellMaterial;
+
+	UPROPERTY()
 	TObjectPtr<UMaterialInstanceDynamic> CoreMaterial;
+
+	UPROPERTY()
+	TObjectPtr<UMaterialInstanceDynamic> ColumnMaterial;
 
 	UPROPERTY()
 	TObjectPtr<UMaterialInstanceDynamic> ShockwaveMaterial;
@@ -65,10 +92,22 @@ protected:
 
 private:
 	void SetupVisualState();
+	void SetImpactComponentsVisible(bool bInVisible);
 
 	TArray<FVector> DebrisPositions;
 	TArray<FVector> DebrisVelocities;
 	TArray<FRotator> DebrisAngularSpeeds;
+	TArray<FVector> SparkVelocities;
+
+	FTransform* DebrisInstanceBuffer = nullptr;
+	int32 CachedDebrisTransformCount = 0;
+
+	bool bHasIncomingShellArc = false;
+	float ShellFlightDurationSeconds = 0.36f;
+	float ShellFlightElapsedSeconds = 0.0f;
+	float ShellArcApexHeight = 320.0f;
+	FVector LaunchWorldLocation = FVector::ZeroVector;
+	FVector ImpactWorldLocation = FVector::ZeroVector;
 
 	float ElapsedSeconds = 0.0f;
 	float EffectScale = 1.0f;

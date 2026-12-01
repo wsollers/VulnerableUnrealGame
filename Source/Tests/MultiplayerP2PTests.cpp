@@ -10,10 +10,17 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 using namespace Battleship;
 
@@ -364,6 +371,194 @@ void TestConfigAndProtocolHelpers()
     CHECK(chatSlot == 3);
     CHECK(chatName == "Admiral");
     CHECK(chatMsg == "Enemy sighted!");
+
+    std::vector<PlayerSlotInfo> standings(2);
+    standings[0].slotIndex = 0;
+    standings[0].occupied = true;
+    std::snprintf(standings[0].playerName, sizeof(standings[0].playerName), "Vance");
+    standings[0].hitsScored = 17;
+    standings[0].shotsFired = 29;
+    standings[1].slotIndex = 1;
+    standings[1].occupied = true;
+    std::snprintf(standings[1].playerName, sizeof(standings[1].playerName), "Halsey");
+    standings[1].hitsScored = 11;
+    standings[1].shotsFired = 28;
+
+    CHECK(ProfileAndConfig::ExportScoreboardCsv("MatchReport_01", standings));
+    {
+        std::ifstream csvIn("Reports/MatchReport_01.csv");
+        CHECK(csvIn.is_open());
+        std::ostringstream csvContents;
+        csvContents << csvIn.rdbuf();
+        std::string csvText = csvContents.str();
+        CHECK(csvText.find("slot,callsign,hits,shots\n") == 0);
+        CHECK(csvText.find("0,Vance,17,29\n") != std::string::npos);
+        CHECK(csvText.find("1,Halsey,11,28\n") != std::string::npos);
+    }
+    std::remove("Reports/MatchReport_01.csv");
+
+    std::string longReportId = "Match_2026_12_01_Extended_Identifier_Alpha_Bravo";
+    CHECK(ProfileAndConfig::ExportScoreboardCsv(longReportId, standings));
+    std::string clampedCsv = "Reports/" + longReportId.substr(0, 32) + ".csv";
+    {
+        std::ifstream clampedIn(clampedCsv);
+        CHECK(clampedIn.is_open());
+    }
+    std::remove(clampedCsv.c_str());
+    CHECK(!ProfileAndConfig::ExportScoreboardCsv("", standings));
+    CHECK(!ProfileAndConfig::ExportScoreboardCsv("../outside", standings));
+    CHECK(!ProfileAndConfig::ExportScoreboardCsv("..\\outside", standings));
+    CHECK(!ProfileAndConfig::ExportScoreboardCsv("nested/report", standings));
+    CHECK(!ProfileAndConfig::ExportScoreboardCsv("CON", standings));
+#ifdef _WIN32
+    _rmdir("Reports");
+#endif
+
+    CHECK(ProfileAndConfig::MaskTokenPreview(nullptr) == "<none>");
+    CHECK(ProfileAndConfig::MaskTokenPreview("") == "<none>");
+    CHECK(ProfileAndConfig::MaskTokenPreview("tok_live_987654321") == "********");
+
+    PlayerProfile snapshotProf{};
+    std::snprintf(snapshotProf.callsign, sizeof(snapshotProf.callsign), "Nimitz");
+    std::snprintf(snapshotProf.preferredHost, sizeof(snapshotProf.preferredHost), "192.168.10.20");
+    snapshotProf.preferredPort = 27779;
+    snapshotProf.matchesPlayed = 14;
+    snapshotProf.matchesWon = 9;
+    std::snprintf(snapshotProf.authToken, sizeof(snapshotProf.authToken), "session_secret_value_42");
+
+    const char* snapshotFile = "unit_profile_snapshot.cfg";
+    REQUIRE(ProfileAndConfig::SaveBoundedProfileSnapshot(snapshotFile, snapshotProf));
+    {
+        std::ifstream snapIn(snapshotFile);
+        REQUIRE(snapIn.is_open());
+        std::ostringstream snapStream;
+        snapStream << snapIn.rdbuf();
+        std::string snapText = snapStream.str();
+        CHECK(snapText.find("callsign=Nimitz") != std::string::npos);
+        CHECK(snapText.find("token=********") != std::string::npos);
+        CHECK(snapText.find("session_secret_value_42") == std::string::npos);
+    }
+    std::remove(snapshotFile);
+    CHECK(!ProfileAndConfig::SaveBoundedProfileSnapshot("../bad_snapshot.cfg", snapshotProf));
+
+    std::vector<ReplayEventFrame> replayFrames(3);
+    replayFrames[0] = ReplayEventFrame{120u, 0, 1, 3, 4, 2};
+    replayFrames[1] = ReplayEventFrame{260u, 1, 0, 5, 5, 3};
+    replayFrames[2] = ReplayEventFrame{410u, 0, 1, 3, 5, 4};
+    const char* replayFile = "unit_replay_preview.bsrp";
+    REQUIRE(ProfileAndConfig::SaveMatchReplay(replayFile, replayFrames));
+    uint32_t previewFrames = 0;
+    CHECK(ProfileAndConfig::LoadReplayHeaderPreview(replayFile, previewFrames));
+    CHECK(previewFrames == 3u);
+    std::remove(replayFile);
+
+    const char* oversizedReplayFile = "unit_replay_oversized.bsrp";
+    {
+        FILE* rawReplay = std::fopen(oversizedReplayFile, "wb");
+        REQUIRE(rawReplay != nullptr);
+        uint32_t magic = 0x42535250u;
+        uint32_t hugeCount = 50000u;
+        std::fwrite(&magic, sizeof(uint32_t), 1, rawReplay);
+        std::fwrite(&hugeCount, sizeof(uint32_t), 1, rawReplay);
+        std::fclose(rawReplay);
+    }
+    uint32_t rejectedFrames = 99u;
+    CHECK(!ProfileAndConfig::LoadReplayHeaderPreview(oversizedReplayFile, rejectedFrames));
+    CHECK(rejectedFrames == 0u);
+    std::remove(oversizedReplayFile);
+
+    CHECK(ProfileAndConfig::ValidateIpv4Literal("127.0.0.1"));
+    CHECK(ProfileAndConfig::ValidateIpv4Literal("0.0.0.0"));
+    CHECK(ProfileAndConfig::ValidateIpv4Literal("192.168.1.255"));
+    CHECK(!ProfileAndConfig::ValidateIpv4Literal(""));
+    CHECK(!ProfileAndConfig::ValidateIpv4Literal("256.1.1.1"));
+    CHECK(!ProfileAndConfig::ValidateIpv4Literal("127.0.1"));
+    CHECK(!ProfileAndConfig::ValidateIpv4Literal("127.0.0.1.2"));
+    CHECK(!ProfileAndConfig::ValidateIpv4Literal("01.2.3.4"));
+    CHECK(!ProfileAndConfig::ValidateIpv4Literal("127.0.0.1 & calc"));
+    CHECK(ProfileAndConfig::FormatEndpointAddress("10.20.30.40", 27777) == "10.20.30.40:27777");
+    CHECK(ProfileAndConfig::FormatEndpointAddress("999.20.30.40", 27777).empty());
+
+    std::vector<PeerEndpointRecord> peerIn(2);
+    peerIn[0].slot = 0;
+    peerIn[0].peerId = 1001u;
+    std::snprintf(peerIn[0].ipAddress, sizeof(peerIn[0].ipAddress), "127.0.0.1");
+    std::snprintf(peerIn[0].playerName, sizeof(peerIn[0].playerName), "Host");
+    peerIn[1].slot = 1;
+    peerIn[1].peerId = 1002u;
+    std::snprintf(peerIn[1].ipAddress, sizeof(peerIn[1].ipAddress), "127.0.0.1");
+    std::snprintf(peerIn[1].playerName, sizeof(peerIn[1].playerName), "Wingman");
+
+    auto peerBytes = P2PProtocol::SerializePeerList(EGameRuleMode::IndividualSalvo, EMatchPhase::Lobby, peerIn);
+    EGameRuleMode parsedMode = EGameRuleMode::IndividualClassic;
+    EMatchPhase parsedPhase = EMatchPhase::Battle;
+    std::vector<PeerEndpointRecord> peerOut;
+    REQUIRE(P2PProtocol::DeserializePeerList(peerBytes.data(), peerBytes.size(), parsedMode, parsedPhase, peerOut));
+    CHECK(parsedMode == EGameRuleMode::IndividualSalvo);
+    CHECK(parsedPhase == EMatchPhase::Lobby);
+    CHECK(peerOut.size() == 2);
+
+    std::vector<uint8_t> excessivePeers(3 + 9 * sizeof(PeerEndpointRecord), 0);
+    excessivePeers[2] = 9;
+    CHECK(!P2PProtocol::DeserializePeerList(excessivePeers.data(), excessivePeers.size(), parsedMode, parsedPhase, peerOut));
+
+    auto hbBytes = P2PProtocol::PackHeartbeatFrame(4500u, 3u, EMatchPhase::Battle, "nominal");
+    HeartbeatFrame hbParsed{};
+    REQUIRE(P2PProtocol::UnpackHeartbeatFrame(hbBytes.data(), hbBytes.size(), hbParsed));
+    CHECK(hbParsed.uptimeMs == 4500u);
+    CHECK(hbParsed.activePeers == 3u);
+    CHECK(hbParsed.matchPhase == static_cast<uint8_t>(EMatchPhase::Battle));
+    CHECK(std::string(hbParsed.statusTag) == "nominal");
+    CHECK(!P2PProtocol::UnpackHeartbeatFrame(hbBytes.data(), hbBytes.size() - 1, hbParsed));
+
+    const uint8_t macRef[16] = {
+        0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
+    };
+    uint8_t macSame[16]{};
+    std::memcpy(macSame, macRef, sizeof(macRef));
+    uint8_t macDiff[16]{};
+    std::memcpy(macDiff, macRef, sizeof(macRef));
+    macDiff[15] ^= 0x01u;
+    CHECK(P2PProtocol::ConstantTimeVerifyMac(macRef, macSame, sizeof(macRef)));
+    CHECK(!P2PProtocol::ConstantTimeVerifyMac(macRef, macDiff, sizeof(macRef)));
+    CHECK(!P2PProtocol::ConstantTimeVerifyMac(nullptr, macSame, sizeof(macRef)));
+    CHECK(!P2PProtocol::ConstantTimeVerifyMac(macRef, macSame, 0));
+
+    std::vector<uint8_t> cellGrid(100, 0);
+    cellGrid[12] = static_cast<uint8_t>(ECellState::Ship);
+    uint32_t crcA = P2PProtocol::ComputeBoardStateChecksum(cellGrid.data(), cellGrid.size());
+    CHECK(crcA != 0u);
+    cellGrid[12] = static_cast<uint8_t>(ECellState::Hit);
+    uint32_t crcB = P2PProtocol::ComputeBoardStateChecksum(cellGrid.data(), cellGrid.size());
+    CHECK(crcB != 0u && crcB != crcA);
+    CHECK(P2PProtocol::ComputeBoardStateChecksum(nullptr, 10) == 0u);
+    std::vector<uint8_t> tooLargeGrid(MAX_GRID_SIZE * MAX_GRID_SIZE + 1, 1);
+    CHECK(P2PProtocol::ComputeBoardStateChecksum(tooLargeGrid.data(), tooLargeGrid.size()) == 0u);
+
+#ifdef _WIN32
+    _putenv_s("BATTLESHIP_METRICS_URL", "");
+    CHECK(ProfileAndConfig::ReadTelemetryEndpointFromEnv().empty());
+    _putenv_s("BATTLESHIP_METRICS_URL", "http://metrics.navalcommand.local/events");
+    CHECK(ProfileAndConfig::ReadTelemetryEndpointFromEnv().empty());
+    _putenv_s("BATTLESHIP_METRICS_URL", "https://metrics.navalcommand.local:8443/v1/events");
+    CHECK(ProfileAndConfig::ReadTelemetryEndpointFromEnv() == "https://metrics.navalcommand.local:8443/v1/events");
+    _putenv_s("BATTLESHIP_METRICS_URL", "https://metrics.navalcommand.local/events;calc");
+    CHECK(ProfileAndConfig::ReadTelemetryEndpointFromEnv().empty());
+    _putenv_s("BATTLESHIP_METRICS_URL", "");
+#endif
+
+    P2PPeerNode localCheckNode;
+    REQUIRE(localCheckNode.StartNode(DEFAULT_P2P_PORT + 10, "DiagCmdr"));
+    localCheckNode.HostNewLobby(EGameRuleMode::IndividualClassic, "DiagLobby");
+    CHECK(localCheckNode.ComputeLocalBoardChecksum() != 0u);
+    CHECK(localCheckNode.GetTelemetryEndpoint().empty());
+    CHECK(localCheckNode.ExportMatchStandings("PeerStandings_01"));
+    std::remove("Reports/PeerStandings_01.csv");
+#ifdef _WIN32
+    _rmdir("Reports");
+#endif
+    localCheckNode.StopNode();
 }
 
 void TestLiveP2P6PlayerWithBots()

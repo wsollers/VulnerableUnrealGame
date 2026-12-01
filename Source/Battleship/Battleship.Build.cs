@@ -20,8 +20,21 @@ public class Battleship : ModuleRules
 			"Engine",
 			"InputCore",
 			"Sockets",
-			"Networking"
+			"Networking",
+			"OnlineSubsystem",
+			"OnlineSubsystemUtils",
+			"HTTP",
+			"Json",
+			"JsonUtilities"
 		});
+
+		PrivateDependencyModuleNames.AddRange(new string[] {
+			"Slate",
+			"SlateCore",
+			"RenderCore"
+		});
+
+		DynamicallyLoadedModuleNames.Add("OnlineSubsystemNull");
 
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{

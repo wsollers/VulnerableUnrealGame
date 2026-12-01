@@ -4,8 +4,12 @@
 #include "Engine/StaticMesh.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
+#include "Misc/Paths.h"
 #include "UObject/ConstructorHelpers.h"
+#include <cstdio>
+#include <cstring>
 
 namespace
 {
@@ -22,8 +26,21 @@ FLinearColor GetCommanderHullColor(int32 InSlot)
 		FLinearColor(0.36f, 0.36f, 0.38f, 1.0f)
 	};
 
-	const int32 SafeSlot = ((InSlot % Battleship::MAX_PLAYERS) + Battleship::MAX_PLAYERS) % Battleship::MAX_PLAYERS;
-	return SlotPalette[SafeSlot];
+	const int32 WrappedSlot = ((InSlot % Battleship::MAX_PLAYERS) + Battleship::MAX_PLAYERS) % Battleship::MAX_PLAYERS;
+	return SlotPalette[WrappedSlot];
+}
+
+const TCHAR* GetShipObjFilename(Battleship::EShipType InType)
+{
+	switch (InType)
+	{
+	case Battleship::EShipType::Carrier:    return TEXT("Carrier.obj");
+	case Battleship::EShipType::Battleship: return TEXT("Battleship.obj");
+	case Battleship::EShipType::Cruiser:    return TEXT("Cruiser.obj");
+	case Battleship::EShipType::Submarine:  return TEXT("Submarine.obj");
+	case Battleship::EShipType::Destroyer:
+	default:                                return TEXT("Destroyer.obj");
+	}
 }
 }
 
@@ -62,6 +79,8 @@ ABattleshipShipActor::ABattleshipShipActor()
 	}
 
 	IdleWavePhase = FMath::FRandRange(0.0f, 2.0f * PI);
+	FMemory::Memzero(ParsedHullVerts, sizeof(ParsedHullVerts));
+	FMemory::Memzero(DeckMarkers, sizeof(DeckMarkers));
 }
 
 void ABattleshipShipActor::ClearShipMeshParts()
@@ -112,6 +131,110 @@ UStaticMesh* ABattleshipShipActor::TryLoadImportedShipMesh(Battleship::EShipType
 	}
 
 	return nullptr;
+}
+
+int32 ABattleshipShipActor::ImportCustomHullObjData(const ANSICHAR* ObjText)
+{
+	if (!ObjText)
+	{
+		return 0;
+	}
+
+	int32 VertCount = 0;
+	const ANSICHAR* Cursor = ObjText;
+	while (*Cursor != '\0')
+	{
+		while (*Cursor == ' ' || *Cursor == '\t' || *Cursor == '\r')
+		{
+			++Cursor;
+		}
+
+		if (Cursor[0] == 'v' && (Cursor[1] == ' ' || Cursor[1] == '\t'))
+		{
+			float VX = 0.0f;
+			float VY = 0.0f;
+			float VZ = 0.0f;
+			if (std::sscanf(Cursor + 2, "%f %f %f", &VX, &VY, &VZ) == 3)
+			{
+				ParsedHullVerts[VertCount++] = FVector(VX, VZ, VY) * CellWorldSize;
+			}
+		}
+
+		while (*Cursor != '\0' && *Cursor != '\n')
+		{
+			++Cursor;
+		}
+		if (*Cursor == '\n')
+		{
+			++Cursor;
+		}
+	}
+
+	ParsedHullVertCount = VertCount;
+	if (VertCount > 0)
+	{
+		CustomHullBounds = FBox(ParsedHullVerts, VertCount);
+	}
+
+	return VertCount;
+}
+
+int32 ABattleshipShipActor::ParseBoundedDeckMarkers(const TArray<FString>& Lines)
+{
+	int32 MarkerCount = 0;
+	for (const FString& RawLine : Lines)
+	{
+		if (MarkerCount >= MaxMarkers)
+		{
+			break;
+		}
+
+		FString TrimmedLine = RawLine.TrimStartAndEnd();
+		if (TrimmedLine.StartsWith(TEXT("v ")))
+		{
+			TArray<FString> Tokens;
+			TrimmedLine.ParseIntoArrayWS(Tokens);
+			if (Tokens.Num() >= 4 && MarkerCount < MaxMarkers)
+			{
+				const float MX = FCString::Atof(*Tokens[1]);
+				const float MY = FCString::Atof(*Tokens[2]);
+				const float MZ = FCString::Atof(*Tokens[3]);
+				if (MY > 0.18f)
+				{
+					DeckMarkers[MarkerCount++] = FVector(MX, MZ, MY) * CellWorldSize;
+				}
+			}
+		}
+	}
+
+	DeckMarkerCount = MarkerCount;
+	return MarkerCount;
+}
+
+void ABattleshipShipActor::TryLoadDiskHullMetadata(Battleship::EShipType InType)
+{
+	const FString StandardObjPath = FPaths::Combine(
+		FPaths::ProjectContentDir(),
+		TEXT("Meshes"),
+		GetShipObjFilename(InType));
+
+	TArray<FString> ObjLines;
+	if (FPaths::FileExists(StandardObjPath) && FFileHelper::LoadFileToStringArray(ObjLines, *StandardObjPath))
+	{
+		ParseBoundedDeckMarkers(ObjLines);
+	}
+
+	const FString CustomHullPath = FPaths::Combine(
+		FPaths::ProjectContentDir(),
+		TEXT("Meshes"),
+		TEXT("Custom"),
+		GetShipObjFilename(InType));
+
+	FString CustomObjSource;
+	if (FPaths::FileExists(CustomHullPath) && FFileHelper::LoadFileToString(CustomObjSource, *CustomHullPath))
+	{
+		ImportCustomHullObjData(TCHAR_TO_UTF8(*CustomObjSource));
+	}
 }
 
 UStaticMeshComponent* ABattleshipShipActor::AddShapePart(
@@ -170,12 +293,14 @@ void ABattleshipShipActor::InitializeShip(
 	CellWorldSize = FMath::Max(InCellWorldSize, 20.0f);
 	OwnerSlot = InOwnerSlot;
 	bIsPreview = bInPreviewMode;
+	bIsHighlighted = false;
 	bIsSinking = false;
 	bSinkingComplete = false;
 	SinkingElapsedSeconds = 0.0f;
 
 	ClearShipMeshParts();
 	SetActorHiddenInGame(false);
+	TryLoadDiskHullMetadata(ShipType);
 
 	const float YawDeg = (Orientation == Battleship::EOrientation::Vertical) ? 90.0f : 0.0f;
 	ShipPivot->SetRelativeLocationAndRotation(FVector::ZeroVector, FRotator(0.0f, YawDeg, 0.0f));
@@ -193,8 +318,8 @@ void ABattleshipShipActor::InitializeShip(
 	{
 		const FBox BoundingBox = ImportedMesh->GetBoundingBox();
 		const FVector MeshSize = BoundingBox.GetSize();
-		const float SafeMeshLen = FMath::Max(MeshSize.X, 1.0f);
-		const float UniformScale = FullLength / SafeMeshLen;
+		const float ClampedMeshLen = FMath::Max(static_cast<float>(MeshSize.X), 1.0f);
+		const float UniformScale = FullLength / ClampedMeshLen;
 		AddShapePart(
 			TEXT("ImportedShipHull"),
 			ImportedMesh,
@@ -422,9 +547,24 @@ void ABattleshipShipActor::SetPreviewState(bool bInPreview, bool bInPlacementVal
 			: FLinearColor(0.92f, 0.16f, 0.14f, 0.65f);
 		ApplyTintToAllParts(PreviewColor);
 	}
+	else if (bIsHighlighted)
+	{
+		ApplyTintToAllParts(ActiveHighlightColor);
+	}
 	else
 	{
 		ApplyTintToAllParts(PrimaryHullColor);
+	}
+}
+
+void ABattleshipShipActor::SetHighlightTint(const FLinearColor& InTintColor, bool bEnableHighlight)
+{
+	bIsHighlighted = bEnableHighlight;
+	ActiveHighlightColor = InTintColor;
+
+	if (!bIsSinking && !bIsPreview)
+	{
+		ApplyTintToAllParts(bIsHighlighted ? ActiveHighlightColor : PrimaryHullColor);
 	}
 }
 
@@ -465,8 +605,8 @@ void ABattleshipShipActor::Tick(float DeltaTime)
 	if (bIsSinking)
 	{
 		SinkingElapsedSeconds += DeltaTime;
-		const float SafeDuration = FMath::Max(SinkingDurationSeconds, 0.1f);
-		const float RawAlpha = FMath::Clamp(SinkingElapsedSeconds / SafeDuration, 0.0f, 1.0f);
+		const float EffectiveDuration = FMath::Max(SinkingDurationSeconds, 0.1f);
+		const float RawAlpha = FMath::Clamp(SinkingElapsedSeconds / EffectiveDuration, 0.0f, 1.0f);
 		const float SmoothAlpha = FMath::SmoothStep(0.0f, 1.0f, RawAlpha);
 		const float SubmergeAlpha = FMath::Pow(RawAlpha, 1.35f);
 

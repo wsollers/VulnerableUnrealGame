@@ -48,6 +48,9 @@ public:
     bool SendFireShot(uint8_t targetSlot, GridCoord coord);
     void SendChat(const std::string& text);
     void TransferFleetPresetToPeers(const std::string& presetName, const std::vector<ShipInstance>& ships);
+    uint32_t ComputeLocalBoardChecksum() const;
+    bool ExportMatchStandings(const std::string& reportId) const;
+    const std::string& GetTelemetryEndpoint() const { return telemetryEndpoint_; }
 
     uint8_t GetLocalSlot() const { return localSlot_; }
     uint32_t GetLocalPeerId() const { return localPeerId_; }
@@ -83,6 +86,7 @@ private:
     uint8_t localSlot_ = 0;
     std::string localName_ = "Commander";
     std::string sessionTitle_ = "Naval Fleet Match";
+    std::string telemetryEndpoint_;
     uint32_t sequenceCounter_ = 1;
 
     BattleshipGameLogic game_;

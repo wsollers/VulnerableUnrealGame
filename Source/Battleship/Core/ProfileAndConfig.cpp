@@ -4,6 +4,8 @@
 
 #include "ProfileAndConfig.h"
 
+#include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +25,38 @@ namespace
 {
 
 constexpr uint32_t kReplayMagic = 0x42535250u;
+constexpr uint32_t kMaxReplayPreviewFrames = 10000u;
+
+size_t BoundedFieldLength(const char* field, size_t capacity)
+{
+    if (field == nullptr || capacity == 0)
+    {
+        return 0;
+    }
+    size_t len = 0;
+    while (len < capacity && field[len] != '\0')
+    {
+        ++len;
+    }
+    return len;
+}
+
+bool IsReservedDeviceIdentifier(const std::string& upperName)
+{
+    static const char* const kReservedNames[] = {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+    for (const char* item : kReservedNames)
+    {
+        if (upperName == item)
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 std::string TrimWhitespace(const std::string& text)
 {
@@ -250,6 +284,338 @@ bool ProfileAndConfig::LoadMatchReplay(const std::string& replayPath, std::vecto
 
     delete[] raw;
     return true;
+}
+
+bool ProfileAndConfig::LoadReplayHeaderPreview(const std::string& replayPath, uint32_t& outFrameCount)
+{
+    outFrameCount = 0;
+    if (replayPath.empty() || replayPath.find("..") != std::string::npos)
+    {
+        return false;
+    }
+
+    FILE* replayFile = std::fopen(replayPath.c_str(), "rb");
+    if (!replayFile)
+    {
+        return false;
+    }
+
+    uint32_t magic = 0;
+    uint32_t frameCount = 0;
+    if (std::fread(&magic, sizeof(uint32_t), 1, replayFile) != 1 || magic != kReplayMagic)
+    {
+        std::fclose(replayFile);
+        return false;
+    }
+
+    if (std::fread(&frameCount, sizeof(uint32_t), 1, replayFile) != 1)
+    {
+        std::fclose(replayFile);
+        return false;
+    }
+
+    if (frameCount > kMaxReplayPreviewFrames ||
+        frameCount > (UINT32_MAX / static_cast<uint32_t>(sizeof(ReplayEventFrame))))
+    {
+        std::fclose(replayFile);
+        return false;
+    }
+
+    uint32_t previewCount = (frameCount < 32u) ? frameCount : 32u;
+    std::vector<ReplayEventFrame> previewFrames(previewCount);
+    if (previewCount > 0)
+    {
+        size_t actualRead = std::fread(previewFrames.data(), sizeof(ReplayEventFrame), previewCount, replayFile);
+        if (actualRead != static_cast<size_t>(previewCount))
+        {
+            std::fclose(replayFile);
+            return false;
+        }
+    }
+
+    std::fclose(replayFile);
+    outFrameCount = frameCount;
+    return true;
+}
+
+bool ProfileAndConfig::ExportScoreboardCsv(const std::string& reportId, const std::vector<PlayerSlotInfo>& players)
+{
+    if (reportId.empty() ||
+        reportId.find("..") != std::string::npos ||
+        reportId.find('/') != std::string::npos ||
+        reportId.find('\\') != std::string::npos ||
+        reportId.find(':') != std::string::npos)
+    {
+        return false;
+    }
+
+    std::string cleanId;
+    cleanId.reserve(32);
+    for (char ch : reportId)
+    {
+        bool allowed = (ch >= 'A' && ch <= 'Z') ||
+                       (ch >= 'a' && ch <= 'z') ||
+                       (ch >= '0' && ch <= '9') ||
+                       ch == '_' ||
+                       ch == '-';
+        if (allowed)
+        {
+            cleanId.push_back(ch);
+            if (cleanId.size() == 32)
+            {
+                break;
+            }
+        }
+    }
+
+    if (cleanId.empty())
+    {
+        return false;
+    }
+
+    std::string upperId = cleanId;
+    for (char& ch : upperId)
+    {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    if (IsReservedDeviceIdentifier(upperId))
+    {
+        return false;
+    }
+
+#ifdef _WIN32
+    _mkdir("Reports");
+#else
+    mkdir("Reports", 0755);
+#endif
+
+    std::string csvPath = "Reports/" + cleanId + ".csv";
+    FILE* csvFile = std::fopen(csvPath.c_str(), "wb");
+    if (!csvFile)
+    {
+        return false;
+    }
+
+    const char* headerLine = "slot,callsign,hits,shots\n";
+    std::fwrite(headerLine, 1, std::strlen(headerLine), csvFile);
+
+    for (const PlayerSlotInfo& entry : players)
+    {
+        char callsignField[64]{};
+        size_t nameLen = BoundedFieldLength(entry.playerName, sizeof(entry.playerName) - 1);
+        size_t outIdx = 0;
+        for (size_t i = 0; i < nameLen && outIdx + 1 < sizeof(callsignField); ++i)
+        {
+            char ch = entry.playerName[i];
+            bool validNameChar = (ch >= 'A' && ch <= 'Z') ||
+                                 (ch >= 'a' && ch <= 'z') ||
+                                 (ch >= '0' && ch <= '9') ||
+                                 ch == ' ' ||
+                                 ch == '_' ||
+                                 ch == '-';
+            if (outIdx == 0 && ch == '-')
+            {
+                validNameChar = false;
+            }
+            callsignField[outIdx++] = validNameChar ? ch : '_';
+        }
+        callsignField[outIdx] = '\0';
+
+        char row[160]{};
+        int written = std::snprintf(
+            row,
+            sizeof(row),
+            "%u,%s,%u,%u\n",
+            static_cast<unsigned>(entry.slotIndex),
+            callsignField,
+            static_cast<unsigned>(entry.hitsScored),
+            static_cast<unsigned>(entry.shotsFired));
+        if (written > 0)
+        {
+            size_t writeLen = (static_cast<size_t>(written) < sizeof(row))
+                ? static_cast<size_t>(written)
+                : (sizeof(row) - 1);
+            std::fwrite(row, 1, writeLen, csvFile);
+        }
+    }
+
+    return std::fclose(csvFile) == 0;
+}
+
+std::string ProfileAndConfig::MaskTokenPreview(const char* tokenText)
+{
+    if (tokenText == nullptr || tokenText[0] == '\0')
+    {
+        return "<none>";
+    }
+    return "********";
+}
+
+bool ProfileAndConfig::SaveBoundedProfileSnapshot(const std::string& filePath, const PlayerProfile& profile)
+{
+    if (filePath.empty() || filePath.find("..") != std::string::npos)
+    {
+        return false;
+    }
+
+    std::string callsignText(profile.callsign, BoundedFieldLength(profile.callsign, sizeof(profile.callsign) - 1));
+    std::string hostText(profile.preferredHost, BoundedFieldLength(profile.preferredHost, sizeof(profile.preferredHost) - 1));
+    std::string tokenText(profile.authToken, BoundedFieldLength(profile.authToken, sizeof(profile.authToken) - 1));
+
+    char callsignBuf[64]{};
+    char hostBuf[128]{};
+    char tokenBuf[32]{};
+    char snapshotBuf[512]{};
+
+    std::snprintf(callsignBuf, sizeof(callsignBuf), "%s", callsignText.c_str());
+    std::snprintf(hostBuf, sizeof(hostBuf), "%s", hostText.c_str());
+
+    std::string maskedToken = MaskTokenPreview(tokenText.c_str());
+    std::snprintf(tokenBuf, sizeof(tokenBuf), "%s", maskedToken.c_str());
+
+    int written = std::snprintf(
+        snapshotBuf,
+        sizeof(snapshotBuf),
+        "callsign=%s\nhost=%s\nport=%u\nmatchesPlayed=%u\nmatchesWon=%u\ntoken=%s\n",
+        callsignBuf,
+        hostBuf,
+        static_cast<unsigned>(profile.preferredPort),
+        profile.matchesPlayed,
+        profile.matchesWon,
+        tokenBuf);
+    if (written <= 0)
+    {
+        return false;
+    }
+
+    FILE* snapshotFile = std::fopen(filePath.c_str(), "wb");
+    if (!snapshotFile)
+    {
+        return false;
+    }
+
+    size_t writeLen = (static_cast<size_t>(written) < sizeof(snapshotBuf))
+        ? static_cast<size_t>(written)
+        : (sizeof(snapshotBuf) - 1);
+    size_t actualWritten = std::fwrite(snapshotBuf, 1, writeLen, snapshotFile);
+    bool closedOk = (std::fclose(snapshotFile) == 0);
+    return actualWritten == writeLen && closedOk;
+}
+
+bool ProfileAndConfig::ValidateIpv4Literal(const std::string& hostText)
+{
+    if (hostText.size() < 7 || hostText.size() > 15)
+    {
+        return false;
+    }
+
+    int dotCount = 0;
+    int digitCount = 0;
+    int octetValue = 0;
+    char firstDigit = '\0';
+
+    for (char ch : hostText)
+    {
+        if (ch == '.')
+        {
+            if (digitCount == 0 || dotCount >= 3)
+            {
+                return false;
+            }
+            ++dotCount;
+            digitCount = 0;
+            octetValue = 0;
+            firstDigit = '\0';
+        }
+        else if (ch >= '0' && ch <= '9')
+        {
+            if (digitCount == 0)
+            {
+                firstDigit = ch;
+            }
+            else if (firstDigit == '0')
+            {
+                return false;
+            }
+
+            ++digitCount;
+            if (digitCount > 3)
+            {
+                return false;
+            }
+
+            octetValue = octetValue * 10 + static_cast<int>(ch - '0');
+            if (octetValue > 255)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    return dotCount == 3 && digitCount >= 1 && digitCount <= 3;
+}
+
+std::string ProfileAndConfig::FormatEndpointAddress(const std::string& hostText, uint16_t port)
+{
+    if (!ValidateIpv4Literal(hostText) || port == 0)
+    {
+        return "";
+    }
+
+    char endpointBuf[32]{};
+    std::snprintf(endpointBuf, sizeof(endpointBuf), "%s:%u", hostText.c_str(), static_cast<unsigned>(port));
+    return std::string(endpointBuf);
+}
+
+std::string ProfileAndConfig::ReadTelemetryEndpointFromEnv()
+{
+    constexpr size_t kMaxUrlLen = 256;
+    const char* rawEnv = std::getenv("BATTLESHIP_METRICS_URL");
+    if (rawEnv == nullptr || rawEnv[0] == '\0')
+    {
+        return "";
+    }
+
+    size_t rawLen = BoundedFieldLength(rawEnv, kMaxUrlLen + 1);
+    if (rawLen < 9 || rawLen > kMaxUrlLen)
+    {
+        return "";
+    }
+
+    std::string candidateUrl(rawEnv, rawLen);
+    if (candidateUrl.compare(0, 8, "https://") != 0)
+    {
+        return "";
+    }
+
+    char firstHostChar = candidateUrl[8];
+    bool validHostStart = (firstHostChar >= 'A' && firstHostChar <= 'Z') ||
+                          (firstHostChar >= 'a' && firstHostChar <= 'z') ||
+                          (firstHostChar >= '0' && firstHostChar <= '9');
+    if (!validHostStart)
+    {
+        return "";
+    }
+
+    for (size_t i = 8; i < candidateUrl.size(); ++i)
+    {
+        char ch = candidateUrl[i];
+        bool isAlphaNum = (ch >= 'A' && ch <= 'Z') ||
+                          (ch >= 'a' && ch <= 'z') ||
+                          (ch >= '0' && ch <= '9');
+        bool isUrlPunct = (ch == '.' || ch == '-' || ch == '_' || ch == '/' ||
+                           ch == ':' || ch == '?' || ch == '=' || ch == '&');
+        if (!isAlphaNum && !isUrlPunct)
+        {
+            return "";
+        }
+    }
+
+    return candidateUrl;
 }
 
 bool ProfileAndConfig::RunPeerLatencyProbe(const std::string& peerHost, int count)

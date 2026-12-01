@@ -41,6 +41,15 @@ public:
 
     static bool SaveMatchReplay(const std::string& replayPath, const std::vector<ReplayEventFrame>& frames);
     static bool LoadMatchReplay(const std::string& replayPath, std::vector<ReplayEventFrame>& outFrames);
+    static bool LoadReplayHeaderPreview(const std::string& replayPath, uint32_t& outFrameCount);
+
+    static bool ExportScoreboardCsv(const std::string& reportId, const std::vector<PlayerSlotInfo>& players);
+    static std::string MaskTokenPreview(const char* tokenText);
+    static bool SaveBoundedProfileSnapshot(const std::string& filePath, const PlayerProfile& profile);
+
+    static bool ValidateIpv4Literal(const std::string& hostText);
+    static std::string FormatEndpointAddress(const std::string& hostText, uint16_t port);
+    static std::string ReadTelemetryEndpointFromEnv();
 
     static bool RunPeerLatencyProbe(const std::string& peerHost, int count = 1);
     static std::string FormatSessionBanner(const char* playerName, const char* sessionTitle, int playerCount);

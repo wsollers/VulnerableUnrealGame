@@ -1,7 +1,11 @@
 #include "BattleshipPlayerController.h"
 #include "BattleshipBoardActor.h"
 #include "BattleshipGameMode.h"
+#include "BattleshipGameState.h"
+#include "BattleshipOnlineSessionSubsystem.h"
 #include "BattleshipP2PSubsystem.h"
+#include "BattleshipPlayerState.h"
+#include "Components/InputComponent.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -19,17 +23,17 @@ void ABattleshipPlayerController::BeginPlay()
 {
 	Super::BeginPlay();
 
-	bShowMouseCursor = true;
-	FInputModeGameAndUI InputMode;
-	InputMode.SetHideCursorDuringCapture(false);
-	InputMode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
-	SetInputMode(InputMode);
-
-	if (const UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem())
+	if (IsLocalController())
 	{
-		const int32 LocalSlot = Subsystem->GetLocalSlot();
-		SelectedTargetSlot = (LocalSlot == 0) ? 1 : 0;
+		bShowMouseCursor = true;
+		FInputModeGameAndUI InputMode;
+		InputMode.SetHideCursorDuringCapture(false);
+		InputMode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+		SetInputMode(InputMode);
 	}
+
+	const int32 LocalSlot = GetEffectiveCommanderSlot();
+	SelectedTargetSlot = (LocalSlot == 0) ? 1 : 0;
 }
 
 void ABattleshipPlayerController::SetupInputComponent()
@@ -55,10 +59,56 @@ UBattleshipP2PSubsystem* ABattleshipPlayerController::GetP2PSubsystem() const
 	return GI ? GI->GetSubsystem<UBattleshipP2PSubsystem>() : nullptr;
 }
 
+UBattleshipOnlineSessionSubsystem* ABattleshipPlayerController::GetOnlineSessionSubsystem() const
+{
+	const UGameInstance* GI = GetGameInstance();
+	return GI ? GI->GetSubsystem<UBattleshipOnlineSessionSubsystem>() : nullptr;
+}
+
 ABattleshipGameMode* ABattleshipPlayerController::GetBattleshipGameMode() const
 {
-	const UWorld* World = GetWorld();
-	return World ? World->GetAuthGameMode<ABattleshipGameMode>() : nullptr;
+	const UWorld* CurrentWorld = GetWorld();
+	return CurrentWorld ? CurrentWorld->GetAuthGameMode<ABattleshipGameMode>() : nullptr;
+}
+
+ABattleshipGameState* ABattleshipPlayerController::GetBattleshipGameState() const
+{
+	const UWorld* CurrentWorld = GetWorld();
+	return CurrentWorld ? CurrentWorld->GetGameState<ABattleshipGameState>() : nullptr;
+}
+
+bool ABattleshipPlayerController::UsesReplicatedMatchFlow() const
+{
+	const UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem();
+	if (Subsystem && Subsystem->IsNodeRunning())
+	{
+		return false;
+	}
+
+	return GetBattleshipGameState() != nullptr;
+}
+
+int32 ABattleshipPlayerController::GetEffectiveCommanderSlot() const
+{
+	if (const ABattleshipPlayerState* CmdrPlayerState = GetPlayerState<ABattleshipPlayerState>())
+	{
+		if (CmdrPlayerState->GetCommanderSlot() >= 0)
+		{
+			return CmdrPlayerState->GetCommanderSlot();
+		}
+	}
+
+	if (ReplicatedAssignedSlot >= 0)
+	{
+		return ReplicatedAssignedSlot;
+	}
+
+	if (const UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem())
+	{
+		return Subsystem->GetLocalSlot();
+	}
+
+	return 0;
 }
 
 bool ABattleshipPlayerController::TraceBoardUnderCursor(
@@ -90,14 +140,14 @@ bool ABattleshipPlayerController::TraceBoardUnderCursor(
 		return false;
 	}
 
-	UWorld* World = GetWorld();
-	if (!World)
+	UWorld* CurrentWorld = GetWorld();
+	if (!CurrentWorld)
 	{
 		return false;
 	}
 
 	float ClosestDistSq = TNumericLimits<float>::Max();
-	for (TActorIterator<ABattleshipBoardActor> It(World); It; ++It)
+	for (TActorIterator<ABattleshipBoardActor> It(CurrentWorld); It; ++It)
 	{
 		ABattleshipBoardActor* Candidate = *It;
 		if (!Candidate)
@@ -107,7 +157,7 @@ bool ABattleshipPlayerController::TraceBoardUnderCursor(
 
 		const FVector PlaneNormal = Candidate->GetActorUpVector();
 		const FPlane BoardPlane(Candidate->GetActorLocation(), PlaneNormal);
-		const float Denom = FVector::DotProduct(WorldDirection, PlaneNormal);
+		const float Denom = static_cast<float>(FVector::DotProduct(WorldDirection, PlaneNormal));
 		if (FMath::Abs(Denom) <= KINDA_SMALL_NUMBER)
 		{
 			continue;
@@ -121,7 +171,7 @@ bool ABattleshipPlayerController::TraceBoardUnderCursor(
 		Battleship::GridCoord CandidateCoord;
 		if (Candidate->WorldToGridCoord(Intersection, CandidateCoord))
 		{
-			const float DistSq = FVector::DistSquared(WorldOrigin, Intersection);
+			const float DistSq = static_cast<float>(FVector::DistSquared(WorldOrigin, Intersection));
 			if (DistSq < ClosestDistSq)
 			{
 				ClosestDistSq = DistSq;
@@ -138,8 +188,10 @@ void ABattleshipPlayerController::PlayerTick(float DeltaTime)
 {
 	Super::PlayerTick(DeltaTime);
 
-	UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem();
-	Battleship::BattleshipGameLogic* GameLogic = Subsystem ? Subsystem->GetGameLogic() : nullptr;
+	if (!IsLocalController())
+	{
+		return;
+	}
 
 	ABattleshipBoardActor* HoveredBoard = nullptr;
 	Battleship::GridCoord HoveredCoord{ 0, 0 };
@@ -158,7 +210,50 @@ void ABattleshipPlayerController::PlayerTick(float DeltaTime)
 
 	LastHoveredBoard = HoveredBoard;
 
-	if (!GameLogic || !HoveredBoard || !bHasHover)
+	if (!HoveredBoard || !bHasHover)
+	{
+		return;
+	}
+
+	if (UsesReplicatedMatchFlow())
+	{
+		const ABattleshipGameState* MatchGameState = GetBattleshipGameState();
+		if (!MatchGameState)
+		{
+			return;
+		}
+
+		const EBattleshipPhase ReplicatedPhase = MatchGameState->GetCurrentPhase();
+		if (ReplicatedPhase == EBattleshipPhase::Placement)
+		{
+			const bool bCanPlace = (HoveredBoard->IsSharedArenaBoard() || HoveredBoard->IsOwnFleetBoard())
+				&& CurrentPlacementShipIndex < Battleship::FLEET_SHIP_COUNT;
+			const Battleship::EShipType PreviewType = static_cast<Battleship::EShipType>(
+				FMath::Clamp(CurrentPlacementShipIndex, 0, Battleship::FLEET_SHIP_COUNT - 1));
+			HoveredBoard->UpdatePlacementPreview(PreviewType, HoveredCoord, CurrentShipOrientation, bCanPlace, bCanPlace);
+			HoveredBoard->SetHoveredCell(HoveredCoord, bCanPlace);
+		}
+		else if (ReplicatedPhase == EBattleshipPhase::Battle)
+		{
+			HoveredBoard->UpdatePlacementPreview(
+				Battleship::EShipType::Destroyer,
+				HoveredCoord,
+				CurrentShipOrientation,
+				false,
+				false);
+			const bool bValidTargetBoard = HoveredBoard->IsSharedArenaBoard() || !HoveredBoard->IsOwnFleetBoard();
+			HoveredBoard->SetHoveredCell(HoveredCoord, bValidTargetBoard);
+		}
+		else
+		{
+			HoveredBoard->SetHoveredCell(HoveredCoord, false);
+		}
+		return;
+	}
+
+	UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem();
+	Battleship::BattleshipGameLogic* GameLogic = Subsystem ? Subsystem->GetGameLogic() : nullptr;
+	if (!GameLogic)
 	{
 		return;
 	}
@@ -266,16 +361,73 @@ void ABattleshipPlayerController::AdvanceToNextUnplacedShip()
 
 void ABattleshipPlayerController::OnFireSalvoPressed()
 {
-	UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem();
-	Battleship::BattleshipGameLogic* GameLogic = Subsystem ? Subsystem->GetGameLogic() : nullptr;
-	if (!Subsystem || !GameLogic)
+	ABattleshipBoardActor* TargetBoard = nullptr;
+	Battleship::GridCoord TargetCoord{ 0, 0 };
+	if (!TraceBoardUnderCursor(TargetBoard, TargetCoord) || !TargetBoard)
 	{
 		return;
 	}
 
-	ABattleshipBoardActor* TargetBoard = nullptr;
-	Battleship::GridCoord TargetCoord{ 0, 0 };
-	if (!TraceBoardUnderCursor(TargetBoard, TargetCoord) || !TargetBoard)
+	if (UsesReplicatedMatchFlow())
+	{
+		const ABattleshipGameState* MatchGameState = GetBattleshipGameState();
+		if (!MatchGameState)
+		{
+			return;
+		}
+
+		const int32 LocalSlot = GetEffectiveCommanderSlot();
+		const EBattleshipPhase ReplicatedPhase = MatchGameState->GetCurrentPhase();
+
+		if (ReplicatedPhase == EBattleshipPhase::Placement)
+		{
+			if ((TargetBoard->IsOwnFleetBoard() || TargetBoard->IsSharedArenaBoard())
+				&& CurrentPlacementShipIndex < Battleship::FLEET_SHIP_COUNT)
+			{
+				const Battleship::EShipType ShipEnum = static_cast<Battleship::EShipType>(CurrentPlacementShipIndex);
+				FBattleshipVesselPlacement NewVessel;
+				NewVessel.VesselClass = static_cast<EBattleshipVesselClass>(CurrentPlacementShipIndex);
+				NewVessel.OwnerSlot = LocalSlot;
+				NewVessel.OriginX = TargetCoord.x;
+				NewVessel.OriginY = TargetCoord.y;
+				NewVessel.bVertical = (CurrentShipOrientation == Battleship::EOrientation::Vertical);
+				NewVessel.Length = Battleship::GetShipLength(ShipEnum);
+				NewVessel.HitMask = 0;
+
+				StagedLocalVessels.Add(NewVessel);
+				++CurrentPlacementShipIndex;
+				if (CurrentPlacementShipIndex >= Battleship::FLEET_SHIP_COUNT)
+				{
+					SubmitStagedFleetToServer();
+				}
+			}
+			return;
+		}
+
+		if (ReplicatedPhase == EBattleshipPhase::Battle)
+		{
+			int32 EffectiveTarget = SelectedTargetSlot;
+			if (!TargetBoard->IsSharedArenaBoard())
+			{
+				if (TargetBoard->IsOwnFleetBoard())
+				{
+					return;
+				}
+				EffectiveTarget = TargetBoard->GetOwningPlayerSlot();
+			}
+
+			if (EffectiveTarget >= 0 && EffectiveTarget < Battleship::MAX_PLAYERS && EffectiveTarget != LocalSlot)
+			{
+				SelectedTargetSlot = EffectiveTarget;
+				ServerRequestFireSalvo(SelectedTargetSlot, TargetCoord.x, TargetCoord.y);
+			}
+		}
+		return;
+	}
+
+	UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem();
+	Battleship::BattleshipGameLogic* GameLogic = Subsystem ? Subsystem->GetGameLogic() : nullptr;
+	if (!Subsystem || !GameLogic)
 	{
 		return;
 	}
@@ -357,10 +509,34 @@ void ABattleshipPlayerController::OnPrevTargetBoardPressed()
 
 void ABattleshipPlayerController::CycleTargetOpponent(int32 InDirection)
 {
+	const int32 LocalSlot = GetEffectiveCommanderSlot();
+	const int32 Step = (InDirection >= 0) ? 1 : -1;
+
+	if (UsesReplicatedMatchFlow())
+	{
+		const ABattleshipGameState* MatchGameState = GetBattleshipGameState();
+		if (MatchGameState)
+		{
+			for (int32 Offset = 0; Offset < Battleship::MAX_PLAYERS; ++Offset)
+			{
+				const int32 Candidate = ((SelectedTargetSlot + Step * (Offset + 1)) % Battleship::MAX_PLAYERS + Battleship::MAX_PLAYERS) % Battleship::MAX_PLAYERS;
+				if (Candidate == LocalSlot)
+				{
+					continue;
+				}
+
+				const FBattleshipCommanderSlotStats Stats = MatchGameState->GetCommanderStatsForSlot(Candidate);
+				if (Stats.bSlotOccupied && !Stats.bEliminated)
+				{
+					SetSelectedTargetSlot(Candidate);
+					return;
+				}
+			}
+		}
+	}
+
 	UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem();
 	const Battleship::BattleshipGameLogic* GameLogic = Subsystem ? Subsystem->GetGameLogic() : nullptr;
-	const int32 LocalSlot = Subsystem ? Subsystem->GetLocalSlot() : 0;
-	const int32 Step = (InDirection >= 0) ? 1 : -1;
 
 	for (int32 Pass = 0; Pass < 2; ++Pass)
 	{
@@ -403,8 +579,7 @@ void ABattleshipPlayerController::CycleTargetOpponent(int32 InDirection)
 
 void ABattleshipPlayerController::SetSelectedTargetSlot(int32 InTargetSlot)
 {
-	const UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem();
-	const int32 LocalSlot = Subsystem ? Subsystem->GetLocalSlot() : 0;
+	const int32 LocalSlot = GetEffectiveCommanderSlot();
 	const int32 Clamped = FMath::Clamp(InTargetSlot, 0, Battleship::MAX_PLAYERS - 1);
 	if (Clamped == LocalSlot)
 	{
@@ -420,6 +595,28 @@ void ABattleshipPlayerController::SetSelectedTargetSlot(int32 InTargetSlot)
 
 void ABattleshipPlayerController::OnAutoPlaceFleetPressed()
 {
+	if (UsesReplicatedMatchFlow())
+	{
+		const int32 LocalSlot = GetEffectiveCommanderSlot();
+		StagedLocalVessels.Reset();
+		for (int32 ShipIdx = 0; ShipIdx < Battleship::FLEET_SHIP_COUNT; ++ShipIdx)
+		{
+			const Battleship::EShipType ShipEnum = static_cast<Battleship::EShipType>(ShipIdx);
+			FBattleshipVesselPlacement Vessel;
+			Vessel.VesselClass = static_cast<EBattleshipVesselClass>(ShipIdx);
+			Vessel.OwnerSlot = LocalSlot;
+			Vessel.OriginX = 0;
+			Vessel.OriginY = ShipIdx * 2;
+			Vessel.bVertical = false;
+			Vessel.Length = Battleship::GetShipLength(ShipEnum);
+			Vessel.HitMask = 0;
+			StagedLocalVessels.Add(Vessel);
+		}
+		CurrentPlacementShipIndex = Battleship::FLEET_SHIP_COUNT;
+		SubmitStagedFleetToServer();
+		return;
+	}
+
 	UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem();
 	if (!Subsystem)
 	{
@@ -438,6 +635,26 @@ void ABattleshipPlayerController::OnAutoPlaceFleetPressed()
 
 void ABattleshipPlayerController::OnReadyTogglePressed()
 {
+	if (UsesReplicatedMatchFlow())
+	{
+		const ABattleshipGameState* MatchGameState = GetBattleshipGameState();
+		const ABattleshipPlayerState* CmdrPlayerState = GetPlayerState<ABattleshipPlayerState>();
+		if (!MatchGameState || !CmdrPlayerState)
+		{
+			return;
+		}
+
+		if (MatchGameState->GetCurrentPhase() == EBattleshipPhase::Lobby)
+		{
+			ServerSetCommanderReady(!CmdrPlayerState->IsCommanderReady());
+		}
+		else if (MatchGameState->GetCurrentPhase() == EBattleshipPhase::Placement)
+		{
+			SubmitStagedFleetToServer();
+		}
+		return;
+	}
+
 	UBattleshipP2PSubsystem* Subsystem = GetP2PSubsystem();
 	Battleship::BattleshipGameLogic* GameLogic = Subsystem ? Subsystem->GetGameLogic() : nullptr;
 	if (!Subsystem || !GameLogic)
@@ -463,5 +680,226 @@ void ABattleshipPlayerController::OnReadyTogglePressed()
 				GM->RefreshAllBoards();
 			}
 		}
+	}
+}
+
+void ABattleshipPlayerController::SubmitStagedFleetToServer()
+{
+	if (StagedLocalVessels.Num() > 0)
+	{
+		ServerSubmitFleetForSlot(GetEffectiveCommanderSlot(), StagedLocalVessels);
+	}
+}
+
+void ABattleshipPlayerController::ServerSubmitFleetForSlot_Implementation(
+	int32 TargetCommanderSlot,
+	const TArray<FBattleshipVesselPlacement>& Vessels)
+{
+	ABattleshipGameMode* AuthGameMode = GetBattleshipGameMode();
+	if (!AuthGameMode)
+	{
+		return;
+	}
+
+	AuthGameMode->ApplySubmittedFleetForSlot(TargetCommanderSlot, Vessels);
+}
+
+void ABattleshipPlayerController::ServerForceCellState_Implementation(
+	int32 BoardSlot,
+	int32 CellIndex,
+	uint8 NewMark)
+{
+	ABattleshipGameState* MatchGameState = GetBattleshipGameState();
+	if (!MatchGameState)
+	{
+		return;
+	}
+
+	MatchGameState->RawGridMarks[BoardSlot][CellIndex] = NewMark;
+}
+
+void ABattleshipPlayerController::ServerExecuteMatchDirective_Implementation(
+	const FString& Directive,
+	int32 TargetSlot)
+{
+	ABattleshipGameMode* AuthGameMode = GetBattleshipGameMode();
+	ABattleshipGameState* MatchGameState = GetBattleshipGameState();
+	if (!AuthGameMode || !MatchGameState)
+	{
+		return;
+	}
+
+	if (Directive.Equals(TEXT("KickSlot"), ESearchCase::IgnoreCase))
+	{
+		AuthGameMode->KickCommanderInSlot(TargetSlot);
+	}
+	else if (Directive.Equals(TEXT("EndMatch"), ESearchCase::IgnoreCase))
+	{
+		MatchGameState->SetCurrentPhase(EBattleshipPhase::PostMatch);
+	}
+	else if (Directive.Equals(TEXT("DeclareWinner"), ESearchCase::IgnoreCase))
+	{
+		MatchGameState->SetWinnerSlot(TargetSlot);
+		MatchGameState->SetCurrentPhase(EBattleshipPhase::PostMatch);
+	}
+	else if (Directive.Equals(TEXT("AddBot"), ESearchCase::IgnoreCase))
+	{
+		AuthGameMode->AddBotCommander();
+	}
+}
+
+bool ABattleshipPlayerController::ServerRequestFireSalvo_Validate(int32 TargetSlot, int32 GridX, int32 GridY)
+{
+	return TargetSlot >= 0 && TargetSlot < 8
+		&& GridX >= 0 && GridX < 24
+		&& GridY >= 0 && GridY < 24;
+}
+
+void ABattleshipPlayerController::ServerRequestFireSalvo_Implementation(int32 TargetSlot, int32 GridX, int32 GridY)
+{
+	if (!HasAuthority())
+	{
+		return;
+	}
+
+	ABattleshipGameState* MatchGameState = GetBattleshipGameState();
+	ABattleshipGameMode* AuthGameMode = GetBattleshipGameMode();
+	const ABattleshipPlayerState* CmdrPlayerState = GetPlayerState<ABattleshipPlayerState>();
+	if (!MatchGameState || !AuthGameMode || !CmdrPlayerState)
+	{
+		return;
+	}
+
+	const int32 ShooterSlot = CmdrPlayerState->GetCommanderSlot();
+	const EBattleshipPhase CurrentPhase = MatchGameState->GetCurrentPhase();
+	if (ShooterSlot < 0 || ShooterSlot >= 8 || ShooterSlot == TargetSlot)
+	{
+		return;
+	}
+
+	if (ShooterSlot != MatchGameState->GetActiveTurnSlot() || CurrentPhase != EBattleshipPhase::Battle)
+	{
+		return;
+	}
+
+	FBattleshipSalvoResult SalvoResult;
+	if (AuthGameMode->ProcessAuthoritativeSalvo(ShooterSlot, TargetSlot, GridX, GridY, SalvoResult))
+	{
+		ClientNotifySalvoAck(SalvoResult);
+	}
+}
+
+bool ABattleshipPlayerController::ServerSelectRuleVariant_Validate(EBattleshipRuleVariant NewVariant)
+{
+	const uint8 VariantValue = static_cast<uint8>(NewVariant);
+	return VariantValue <= static_cast<uint8>(EBattleshipRuleVariant::SharedOceanArena);
+}
+
+void ABattleshipPlayerController::ServerSelectRuleVariant_Implementation(EBattleshipRuleVariant NewVariant)
+{
+	if (!HasAuthority())
+	{
+		return;
+	}
+
+	ABattleshipGameState* MatchGameState = GetBattleshipGameState();
+	ABattleshipGameMode* AuthGameMode = GetBattleshipGameMode();
+	const ABattleshipPlayerState* CmdrPlayerState = GetPlayerState<ABattleshipPlayerState>();
+	if (!MatchGameState || !AuthGameMode || !CmdrPlayerState)
+	{
+		return;
+	}
+
+	if (CmdrPlayerState->GetCommanderSlot() != 0)
+	{
+		return;
+	}
+
+	if (MatchGameState->GetCurrentPhase() != EBattleshipPhase::Lobby)
+	{
+		return;
+	}
+
+	AuthGameMode->ConfigureMatchRuleVariant(NewVariant);
+}
+
+bool ABattleshipPlayerController::ServerSetCommanderReady_Validate(bool bNewReady)
+{
+	(void)bNewReady;
+	return true;
+}
+
+void ABattleshipPlayerController::ServerSetCommanderReady_Implementation(bool bNewReady)
+{
+	if (!HasAuthority())
+	{
+		return;
+	}
+
+	ABattleshipGameMode* AuthGameMode = GetBattleshipGameMode();
+	const ABattleshipPlayerState* CmdrPlayerState = GetPlayerState<ABattleshipPlayerState>();
+	if (!AuthGameMode || !CmdrPlayerState)
+	{
+		return;
+	}
+
+	const int32 CallerSlot = CmdrPlayerState->GetCommanderSlot();
+	if (CallerSlot >= 0 && CallerSlot < 8)
+	{
+		AuthGameMode->UpdateCommanderReadyStatus(CallerSlot, bNewReady);
+	}
+}
+
+bool ABattleshipPlayerController::ServerSendChatMessage_Validate(const FString& ChatMessage)
+{
+	return ChatMessage.Len() <= 256;
+}
+
+void ABattleshipPlayerController::ServerSendChatMessage_Implementation(const FString& ChatMessage)
+{
+	if (!HasAuthority() || ChatMessage.IsEmpty())
+	{
+		return;
+	}
+
+	ABattleshipGameMode* AuthGameMode = GetBattleshipGameMode();
+	const ABattleshipPlayerState* CmdrPlayerState = GetPlayerState<ABattleshipPlayerState>();
+	if (!AuthGameMode || !CmdrPlayerState)
+	{
+		return;
+	}
+
+	const int32 CallerSlot = CmdrPlayerState->GetCommanderSlot();
+	if (CallerSlot >= 0 && CallerSlot < 8)
+	{
+		AuthGameMode->BroadcastCommanderChat(CallerSlot, CmdrPlayerState->GetCommanderCallsign(), ChatMessage.Left(256));
+	}
+}
+
+void ABattleshipPlayerController::ClientSyncAssignedCommanderSlot_Implementation(
+	int32 AssignedSlot,
+	const FString& JoinTicket)
+{
+	ReplicatedAssignedSlot = AssignedSlot;
+	CachedSessionTicket = JoinTicket;
+	SelectedTargetSlot = (AssignedSlot == 0) ? 1 : 0;
+}
+
+void ABattleshipPlayerController::ClientReceiveFogFilteredFleet_Implementation(
+	const TArray<FBattleshipVesselPlacement>& VisibleVessels)
+{
+	ClientVisibleVessels = VisibleVessels;
+}
+
+void ABattleshipPlayerController::ClientNotifySalvoAck_Implementation(const FBattleshipSalvoResult& SalvoResult)
+{
+	LastAcknowledgedSalvo = SalvoResult;
+}
+
+void ABattleshipPlayerController::ClientReceivePeerRedirect_Implementation(const FString& RedirectEndpoint)
+{
+	if (UBattleshipOnlineSessionSubsystem* OnlineSub = GetOnlineSessionSubsystem())
+	{
+		OnlineSub->TravelToVerifiedLanEndpoint(this, RedirectEndpoint);
 	}
 }
