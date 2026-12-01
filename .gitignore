@@ -1,0 +1,27 @@
+# Unreal Engine generated directories
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+Build/
+
+# CMake & MSVC standalone build directories
+build/
+out/
+.vs/
+*.VC.db
+*.VC.opendb
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+
+# Runtime artifacts & profiles
+Profiles/*.dat
+Presets/*.flt
+Replays/*.rpl
+*.log
+*.dmp
+*.pdb
+*.ilk
+*.obj.tmp
